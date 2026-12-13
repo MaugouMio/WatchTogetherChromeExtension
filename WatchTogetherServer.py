@@ -6,12 +6,6 @@ except:
 	os.system("pip3 install websockets")
 	import websockets
 
-try:
-	import pytube
-except:
-	os.system("pip3 install pytube")
-	import pytube
-
 import ssl
 import asyncio
 import json
@@ -19,15 +13,177 @@ import time
 import random
 import re
 import uuid
+import urllib.parse
+import urllib.request
 
 
-
-YT_VID_REGEX = r"v=([^\&\?\/]*)"
 PLAYMODE = {
 	"DEFAULT": 0,
 	"LOOP": 1,
 	"RANDOM": 2
 }
+
+YT_HEADERS = {
+	"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	"Accept-Language": "en-US,en;q=0.9",
+}
+
+def extract_playlist_id(url):
+	url = str(url or "").strip()
+	parsed = urllib.parse.urlparse(url)
+	qs = urllib.parse.parse_qs(parsed.query)
+	if "list" in qs and qs["list"]:
+		return qs["list"][0]
+	m = re.search(r"/s_p/([A-Za-z0-9_-]+)", url)
+	if m:
+		return m.group(1)
+	if re.match(r"^(PL|OLAK5uy_|UU|LL|FL|RD|RDCLAK5uy_)[A-Za-z0-9_-]+$", url):
+		return url
+	return None
+
+def _extract_json_after(text, patterns):
+	decoder = json.JSONDecoder()
+	for pat in patterns:
+		for m in re.finditer(pat, text):
+			idx = m.end()
+			while idx < len(text) and text[idx].isspace():
+				idx += 1
+			if idx < len(text) and text[idx] == "{":
+				try:
+					obj, _ = decoder.raw_decode(text, idx)
+					return obj
+				except json.JSONDecodeError:
+					continue
+	return None
+
+def _extract_videos_and_token(data):
+	video_ids = []
+	continuation = None
+
+	def collect_items(items):
+		nonlocal continuation
+		for item in items:
+			if "lockupViewModel" in item:
+				lv = item["lockupViewModel"]
+				if lv.get("contentType") in (None, "LOCKUP_CONTENT_TYPE_VIDEO"):
+					vid = lv.get("contentId")
+					if not vid:
+						try:
+							vid = lv["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"]["watchEndpoint"]["videoId"]
+						except (KeyError, TypeError):
+							pass
+					if vid:
+						video_ids.append(vid)
+			elif "playlistVideoRenderer" in item:
+				vid = item["playlistVideoRenderer"].get("videoId")
+				if vid:
+					video_ids.append(vid)
+			elif "continuationItemRenderer" in item:
+				try:
+					continuation = item["continuationItemRenderer"]["continuationEndpoint"]["continuationCommand"]["token"]
+				except (KeyError, TypeError):
+					pass
+			elif "continuationItemViewModel" in item:
+				try:
+					continuation = item["continuationItemViewModel"]["continuationCommand"]["innertubeCommand"]["continuationCommand"]["token"]
+				except (KeyError, TypeError):
+					pass
+
+	try:
+		tabs = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]
+		sec_contents = tabs[0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"]
+		for sec in sec_contents:
+			if "itemSectionRenderer" in sec:
+				sub = sec["itemSectionRenderer"].get("contents", [])
+				if sub and "playlistVideoListRenderer" in sub[0]:
+					collect_items(sub[0]["playlistVideoListRenderer"].get("contents", []))
+				else:
+					collect_items(sub)
+	except (KeyError, IndexError, TypeError):
+		pass
+
+	if "onResponseReceivedActions" in data:
+		for action in data["onResponseReceivedActions"]:
+			items = action.get("appendContinuationItemsAction", {}).get("continuationItems", [])
+			collect_items(items)
+
+	return video_ids, continuation
+
+def fetch_youtube_playlist(playlist_id):
+	req = urllib.request.Request(f"https://www.youtube.com/playlist?list={playlist_id}", headers=YT_HEADERS)
+	html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+
+	initial_data = _extract_json_after(html, [
+		r"var\s+ytInitialData\s*=\s*",
+		r"window\[['\"]ytInitialData['\"]\]\s*=\s*",
+		r"ytInitialData\s*=\s*",
+	])
+	ytcfg = _extract_json_after(html, [r"ytcfg\.set\("]) or {}
+	if not initial_data:
+		raise ValueError("Could not extract ytInitialData")
+
+	sidebar_items = initial_data.get("sidebar", {}).get("playlistSidebarRenderer", {}).get("items", [])
+	primary = sidebar_items[0].get("playlistSidebarPrimaryInfoRenderer", {}) if sidebar_items else {}
+
+	playlist_title = None
+	try:
+		playlist_title = primary["title"]["runs"][0]["text"]
+	except (KeyError, IndexError, TypeError):
+		pass
+	if not playlist_title:
+		playlist_title = (
+			initial_data.get("metadata", {}).get("playlistMetadataRenderer", {}).get("title")
+			or initial_data.get("header", {}).get("playlistHeaderRenderer", {}).get("title", {}).get("simpleText")
+			or playlist_id
+		)
+
+	video_id_list = []
+	seen = set()
+	vids, token = _extract_videos_and_token(initial_data)
+	for vid in vids:
+		if vid not in seen:
+			seen.add(vid)
+			video_id_list.append(vid)
+
+	api_key = ytcfg.get("INNERTUBE_API_KEY")
+	context = ytcfg.get("INNERTUBE_CONTEXT")
+	pages = 0
+	while token and api_key and context and pages < 30:
+		pages += 1
+		post_url = f"https://www.youtube.com/youtubei/v1/browse?key={api_key}"
+		payload = json.dumps({"context": context, "continuation": token}).encode("utf-8")
+		post_req = urllib.request.Request(
+			post_url,
+			data=payload,
+			headers={**YT_HEADERS, "Content-Type": "application/json"},
+			method="POST",
+		)
+		resp = json.loads(urllib.request.urlopen(post_req, timeout=15).read().decode("utf-8"))
+		vids, token = _extract_videos_and_token(resp)
+		if not vids:
+			break
+		for vid in vids:
+			if vid not in seen:
+				seen.add(vid)
+				video_id_list.append(vid)
+
+	if not video_id_list:
+		raise ValueError("No videos found in playlist")
+
+	icon_url = ""
+	thumb_data = primary.get("thumbnailRenderer", {})
+	if "playlistCustomThumbnailRenderer" in thumb_data:
+		icon_url = thumb_data["playlistCustomThumbnailRenderer"]["thumbnail"]["thumbnails"][-1]["url"]
+	elif "playlistVideoThumbnailRenderer" in thumb_data:
+		icon_url = thumb_data["playlistVideoThumbnailRenderer"]["thumbnail"]["thumbnails"][-1]["url"]
+	else:
+		icon_url = f"https://i.ytimg.com/vi/{video_id_list[0]}/mqdefault.jpg"
+
+	return {
+		"title": playlist_title,
+		"icon": icon_url,
+		"list": video_id_list,
+	}
 
 
 
@@ -199,6 +355,11 @@ def normalize_play_state(state):
 		state["current_id"] = -1
 		state["start_time"] = 0
 		state["pause_time"] = 0
+
+	# drop invalid empty cached playlist entries from older pytube bugs
+	cache = state.get("playlist_info_cache")
+	if isinstance(cache, dict):
+		state["playlist_info_cache"] = {k: v for k, v in cache.items() if isinstance(v, dict) and v.get("list")}
 	return state
 
 def get_active_playlist():
@@ -559,22 +720,18 @@ async def process(websocket, path):
 			
 			elif protocol == "search":
 				try:
-					playlist_obj = pytube.Playlist(data["url"])
-					playlist_id = playlist_obj.playlist_id
-					if playlist_id not in play_state["playlist_info_cache"]:
-						playlist_title = playlist_obj.title
-						video_id_list = [re.search(YT_VID_REGEX, url).group(1) for url in playlist_obj.video_urls]
-						
-						thumbnailData = playlist_obj.sidebar_info[0]["playlistSidebarPrimaryInfoRenderer"]["thumbnailRenderer"]
-						if "playlistCustomThumbnailRenderer" in thumbnailData:  # has custom thumbnail for playlist
-							icon_url = thumbnailData["playlistCustomThumbnailRenderer"]["thumbnail"]["thumbnails"][-1]["url"]
-						else:  # use first video thumbnail
-							icon_url = f"https://i.ytimg.com/vi/{video_id_list[0]}/mqdefault.jpg"
-							
-						play_state["playlist_info_cache"][playlist_id] = { "title": playlist_title, "icon": icon_url, "list": video_id_list }
-					
+					playlist_id = extract_playlist_id(data.get("url", ""))
+					if not playlist_id:
+						raise ValueError("Invalid playlist URL")
+
+					cached = play_state["playlist_info_cache"].get(playlist_id)
+					if not cached or not cached.get("list"):
+						loop = asyncio.get_running_loop()
+						play_state["playlist_info_cache"][playlist_id] = await loop.run_in_executor(None, fetch_youtube_playlist, playlist_id)
+
 					await websocket.send(GetPlaylistPacket(play_state["playlist_info_cache"][playlist_id]))
-				except:
+				except Exception as err:
+					print(f"[search] error: {err}")
 					await websocket.send(GetPlaylistPacket(None))
 					
 			elif protocol == "playmode":
