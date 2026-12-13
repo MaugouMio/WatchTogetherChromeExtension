@@ -27,6 +27,8 @@ window.addEventListener("load", () => {
 });
 
 window.addEventListener("message", (event) => {
+	if (event.source !== window || !event.data)
+		return;
 	let msg = event.data;
 	switch (msg.type) {
 		case "join_sound":
@@ -37,6 +39,21 @@ window.addEventListener("message", (event) => {
 			break;
 		case "sound_volume":
 			setSoundVolume(msg.value / 100);
+			break;
+		case "export_bookmarks":
+			chrome.runtime.sendMessage({
+				type: "export_bookmarks",
+				html: msg.html,
+				filename: msg.filename
+			}, (response) => {
+				if (chrome.runtime.lastError || (response && !response.ok)) {
+					window.postMessage({
+						type: "export_bookmarks_fallback",
+						html: msg.html,
+						filename: msg.filename
+					});
+				}
+			});
 			break;
 	}
 });

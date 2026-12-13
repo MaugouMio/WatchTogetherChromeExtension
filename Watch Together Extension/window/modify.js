@@ -366,15 +366,75 @@ function renderPlaylistManagerList() {
 	}
 }
 
+function escapeBookmarkHtml(str) {
+	return String(str)
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;");
+}
+
+function sanitizeDownloadFilename(name) {
+	let cleaned = String(name || "playlist").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
+	return cleaned || "playlist";
+}
+
+function buildBookmarksHtml(playlistName, videoIds) {
+	const CHUNK_SIZE = 50;
+	const timestamp = Math.floor(Date.now() / 1000);
+	const escapedName = escapeBookmarkHtml(playlistName);
+	const links = [];
+
+	for (let start = 0; start < videoIds.length; start += CHUNK_SIZE) {
+		const chunk = videoIds.slice(start, start + CHUNK_SIZE);
+		const rangeStart = start + 1;
+		const rangeEnd = start + chunk.length;
+		const ytUrl = `https://www.youtube.com/watch_videos?video_ids=${chunk.map(encodeURIComponent).join(",")}`;
+		const label = `${escapedName} (${rangeStart}-${rangeEnd})`;
+		links.push(`        <DT><A HREF="${ytUrl}" ADD_DATE="${timestamp}">${label}</A>`);
+	}
+
+	return [
+		"<!DOCTYPE NETSCAPE-Bookmark-file-1>",
+		"<!-- This is an automatically generated file.",
+		"     It will be read and overwritten.",
+		"     DO NOT EDIT! -->",
+		'<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+		`<TITLE>${escapedName}</TITLE>`,
+		"<DL><p>",
+		`    <DT><H3 ADD_DATE="${timestamp}" LAST_MODIFIED="${timestamp}">${escapedName}</H3>`,
+		"    <DL><p>",
+		...links,
+		"    </DL><p>",
+		"</DL><p>",
+		""
+	].join("\n");
+}
+
+function triggerBlobDownload(htmlContent, filename) {
+	const blob = new Blob([htmlContent], { type: "text/html;charset=utf-8" });
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	document.body.removeChild(a);
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function updatePreviewActionButtons() {
 	if (typeof pmSwitchBtn === "undefined")
 		return;
 	let hasSelection = selectedPreviewPlaylistId !== "" && serverPlaylists.some(pl => pl.id === selectedPreviewPlaylistId);
 	let isActive = selectedPreviewPlaylistId === currentPlaylistId;
+	let hasPreviewLoaded = previewPlaylistData !== null && previewPlaylistData.id === selectedPreviewPlaylistId;
+	let hasVideos = hasPreviewLoaded && Array.isArray(previewPlaylistData.playlist) && previewPlaylistData.playlist.length > 0;
 
 	pmSwitchBtn.disabled = !hasSelection || isActive;
 	pmSwitchBtn.textContent = isActive ? "Current Playlist" : "Switch to Playlist";
 	pmDuplicateBtn.disabled = !hasSelection;
+	pmExportBtn.disabled = !hasSelection || !hasVideos;
 	pmRenameBtn.disabled = !hasSelection;
 	pmDeleteBtn.disabled = !hasSelection || serverPlaylists.length <= 1;
 }
@@ -880,6 +940,9 @@ if (watchTogetherIP != null) {
 				soundSlider.value = msg.value;
 				soundVolumeText.innerHTML = sanitizePolicy.createHTML(`${msg.value}%`);
 				break;
+			case "export_bookmarks_fallback":
+				triggerBlobDownload(msg.html, msg.filename);
+				break;
 		}
 	});
 	// Inject some HTML elements =======================================================
@@ -1103,6 +1166,24 @@ if (watchTogetherIP != null) {
 									sendMsg({"type": "duplicate_playlist", "id": selectedPreviewPlaylistId});
 								});
 								pmPreviewActions.appendChild(pmDuplicateBtn);
+
+								var pmExportBtn = document.createElement("button");
+								pmExportBtn.className = "pm-action-btn";
+								pmExportBtn.textContent = "Export";
+								pmExportBtn.title = "Export as YouTube bookmark HTML (50 videos per URL)";
+								pmExportBtn.addEventListener("click", function() {
+									if (!previewPlaylistData || previewPlaylistData.id !== selectedPreviewPlaylistId || previewPlaylistData.playlist.length === 0)
+										return;
+									const videoIds = previewPlaylistData.playlist.map(item => item.vid);
+									const html = buildBookmarksHtml(previewPlaylistData.name, videoIds);
+									const filename = `${sanitizeDownloadFilename(previewPlaylistData.name)}.html`;
+									window.postMessage({
+										type: "export_bookmarks",
+										html: html,
+										filename: filename
+									});
+								});
+								pmPreviewActions.appendChild(pmExportBtn);
 
 								var pmRenameBtn = document.createElement("button");
 								pmRenameBtn.className = "pm-action-btn";

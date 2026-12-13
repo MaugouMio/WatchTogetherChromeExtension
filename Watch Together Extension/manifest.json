@@ -3,7 +3,8 @@
   "name": "Watch Together",
   "version": "0.0.1",
   "permissions": [
-    "storage"
+    "storage",
+    "downloads"
   ],
   "action": {},
   "background": {
