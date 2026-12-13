@@ -40,6 +40,7 @@ var serverPlaybackRate = 1;
 var serverSelfLoop = false;
 var serverHasPin = false;
 var cacheVideoInfo = {};
+var cachePlaylistInfo = {};
 
 var currentPlaylistId = "";
 var currentPlaylistName = "";
@@ -900,6 +901,229 @@ function onVideoError(e) {
 
 
 
+function extractPlaylistId(rawUrl) {
+	const urlStr = String(rawUrl || "").trim();
+	if (!urlStr)
+		return null;
+	try {
+		const parsed = new URL(urlStr);
+		const listParam = parsed.searchParams.get("list");
+		if (listParam)
+			return listParam;
+	}
+	catch (e) {}
+
+	const listMatch = urlStr.match(/[?&]list=([A-Za-z0-9_-]+)/);
+	if (listMatch)
+		return listMatch[1];
+
+	const spMatch = urlStr.match(/\/s_p\/([A-Za-z0-9_-]+)/);
+	if (spMatch)
+		return spMatch[1];
+
+	if (/^(PL|OLAK5uy_|UU|LL|WL|FL|RD|RDCLAK5uy_)[A-Za-z0-9_-]+$/.test(urlStr))
+		return urlStr;
+
+	return null;
+}
+
+function extractBalancedJsonAfter(text, patterns) {
+	for (const pat of patterns) {
+		const re = new RegExp(pat.source, pat.flags.includes("g") ? pat.flags : pat.flags + "g");
+		let match;
+		while ((match = re.exec(text)) !== null) {
+			let idx = match.index + match[0].length;
+			while (idx < text.length && /\s/.test(text[idx]))
+				idx++;
+			if (text[idx] !== "{")
+				continue;
+
+			let depth = 0;
+			let inString = false;
+			let escaped = false;
+			for (let i = idx; i < text.length; i++) {
+				const ch = text[i];
+				if (inString) {
+					if (escaped) {
+						escaped = false;
+					}
+					else if (ch === "\\") {
+						escaped = true;
+					}
+					else if (ch === '"') {
+						inString = false;
+					}
+				}
+				else {
+					if (ch === '"') {
+						inString = true;
+					}
+					else if (ch === "{") {
+						depth++;
+					}
+					else if (ch === "}") {
+						depth--;
+						if (depth === 0) {
+							try {
+								return JSON.parse(text.slice(idx, i + 1));
+							}
+							catch (e) {
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return null;
+}
+
+function extractPlaylistVideosAndToken(data) {
+	const videoIds = [];
+	let continuation = null;
+
+	function collectItems(items) {
+		if (!Array.isArray(items))
+			return;
+		for (const item of items) {
+			if (item && item.lockupViewModel) {
+				const lv = item.lockupViewModel;
+				if (lv.contentType === undefined || lv.contentType === "LOCKUP_CONTENT_TYPE_VIDEO") {
+					const vid = lv.contentId || lv?.rendererContext?.commandContext?.onTap?.innertubeCommand?.watchEndpoint?.videoId;
+					if (vid)
+						videoIds.push(vid);
+				}
+			}
+			else if (item && item.playlistVideoRenderer) {
+				const vid = item.playlistVideoRenderer.videoId;
+				if (vid)
+					videoIds.push(vid);
+			}
+			else if (item && item.continuationItemRenderer) {
+				const tok = item.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+				if (tok)
+					continuation = tok;
+			}
+			else if (item && item.continuationItemViewModel) {
+				const tok = item.continuationItemViewModel?.continuationCommand?.innertubeCommand?.continuationCommand?.token;
+				if (tok)
+					continuation = tok;
+			}
+		}
+	}
+
+	const secContents = data?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer?.contents;
+	if (Array.isArray(secContents)) {
+		for (const sec of secContents) {
+			if (sec && sec.itemSectionRenderer) {
+				const sub = sec.itemSectionRenderer.contents;
+				if (Array.isArray(sub) && sub.length > 0 && sub[0].playlistVideoListRenderer)
+					collectItems(sub[0].playlistVideoListRenderer.contents);
+				else
+					collectItems(sub);
+			}
+		}
+	}
+
+	if (Array.isArray(data?.onResponseReceivedActions)) {
+		for (const action of data.onResponseReceivedActions) {
+			collectItems(action?.appendContinuationItemsAction?.continuationItems);
+		}
+	}
+
+	return { videoIds, continuation };
+}
+
+async function fetchYouTubePlaylistClient(rawUrl) {
+	const playlistId = extractPlaylistId(rawUrl);
+	if (!playlistId)
+		throw new Error("Invalid playlist URL");
+
+	if (cachePlaylistInfo[playlistId] && cachePlaylistInfo[playlistId].list.length > 0)
+		return cachePlaylistInfo[playlistId];
+
+	const res = await fetch(`https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`, {
+		credentials: "include"
+	});
+	if (!res.ok)
+		throw new Error(`HTTP ${res.status}`);
+	const html = await res.text();
+
+	const initialData = extractBalancedJsonAfter(html, [
+		/var\s+ytInitialData\s*=\s*/,
+		/window\[['"]ytInitialData['"]\]\s*=\s*/,
+		/ytInitialData\s*=\s*/
+	]);
+	const ytcfg = extractBalancedJsonAfter(html, [/ytcfg\.set\(/]) || {};
+	if (!initialData)
+		throw new Error("Could not extract ytInitialData");
+
+	const sidebarItems = initialData?.sidebar?.playlistSidebarRenderer?.items || [];
+	const primary = sidebarItems[0]?.playlistSidebarPrimaryInfoRenderer || {};
+	const playlistTitle =
+		primary?.title?.runs?.[0]?.text ||
+		initialData?.metadata?.playlistMetadataRenderer?.title ||
+		initialData?.header?.playlistHeaderRenderer?.title?.simpleText ||
+		playlistId;
+
+	const videoIdList = [];
+	const seen = new Set();
+	let { videoIds, continuation } = extractPlaylistVideosAndToken(initialData);
+	for (const vid of videoIds) {
+		if (!seen.has(vid)) {
+			seen.add(vid);
+			videoIdList.push(vid);
+		}
+	}
+
+	const apiKey = ytcfg.INNERTUBE_API_KEY;
+	const context = ytcfg.INNERTUBE_CONTEXT;
+	let pages = 0;
+	while (continuation && apiKey && context && pages < 30) {
+		pages++;
+		const contRes = await fetch(`https://www.youtube.com/youtubei/v1/browse?key=${encodeURIComponent(apiKey)}`, {
+			method: "POST",
+			credentials: "include",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ context: context, continuation: continuation })
+		});
+		if (!contRes.ok)
+			break;
+		const contJson = await contRes.json();
+		const nextPage = extractPlaylistVideosAndToken(contJson);
+		continuation = nextPage.continuation;
+		if (nextPage.videoIds.length === 0)
+			break;
+		for (const vid of nextPage.videoIds) {
+			if (!seen.has(vid)) {
+				seen.add(vid);
+				videoIdList.push(vid);
+			}
+		}
+	}
+
+	if (videoIdList.length === 0)
+		throw new Error("No videos found in playlist");
+
+	const thumbData = primary?.thumbnailRenderer || {};
+	let iconUrl = "";
+	if (thumbData.playlistCustomThumbnailRenderer) {
+		const thumbs = thumbData.playlistCustomThumbnailRenderer.thumbnail?.thumbnails || [];
+		iconUrl = thumbs.length > 0 ? thumbs[thumbs.length - 1].url : "";
+	}
+	else if (thumbData.playlistVideoThumbnailRenderer) {
+		const thumbs = thumbData.playlistVideoThumbnailRenderer.thumbnail?.thumbnails || [];
+		iconUrl = thumbs.length > 0 ? thumbs[thumbs.length - 1].url : "";
+	}
+	if (!iconUrl)
+		iconUrl = `https://i.ytimg.com/vi/${videoIdList[0]}/mqdefault.jpg`;
+
+	const result = { title: playlistTitle, icon: iconUrl, list: videoIdList };
+	cachePlaylistInfo[playlistId] = result;
+	return result;
+}
+
 function showSearchResult(imageUrl, title, author) {
 	$searchResultImg.src = imageUrl;
 	$searchResultTitle.innerHTML = sanitizePolicy.createHTML(title);
@@ -1438,9 +1662,24 @@ if (watchTogetherIP != null) {
 		$searchPlaylistButton.id = "playlist-button";
 		$searchPlaylistButton.className = "search-button";
 		$searchPlaylistButton.innerHTML = sanitizePolicy.createHTML("Playlist");
-		$searchPlaylistButton.addEventListener("click", function() {
-			sendMsg({"type": "search", "url": $urlInput.value});
+		$searchPlaylistButton.addEventListener("click", async function() {
+			const rawUrl = $urlInput.value;
 			$urlInput.value = "";
+			$searchPlaylistButton.disabled = true;
+			$searchPlaylistButton.textContent = "Loading...";
+			try {
+				const plData = await fetchYouTubePlaylistClient(rawUrl);
+				searchResultPlaylist = plData.list;
+				showSearchResult(plData.icon, plData.title, searchResultPlaylist.length + " clip(s)");
+			}
+			catch (err) {
+				console.error("[WatchTogether] playlist fetch error:", err);
+				alert("Invalid playlist url!");
+			}
+			finally {
+				$searchPlaylistButton.disabled = false;
+				$searchPlaylistButton.textContent = "Playlist";
+			}
 		});
 		searchField.appendChild($searchPlaylistButton);
 	
