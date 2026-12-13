@@ -41,6 +41,8 @@ var serverSelfLoop = false;
 var serverHasPin = false;
 var cacheVideoInfo = {};
 var cachePlaylistInfo = {};
+var targetPageTitle = "WatchTogether";
+var titleObserver = null;
 
 var currentPlaylistId = "";
 var currentPlaylistName = "";
@@ -173,6 +175,41 @@ function onServerClosed() {
 	history.back();
 };
 
+function applyPageTitle() {
+	if (document.title !== targetPageTitle)
+		document.title = targetPageTitle;
+}
+
+function updatePageTitle() {
+	if (playingID >= 0 && serverPlaylist[playingID]) {
+		const videoID = serverPlaylist[playingID].vid;
+		const info = cacheVideoInfo[videoID];
+		if (info && info.title) {
+			targetPageTitle = `${info.title} - WatchTogether`;
+			applyPageTitle();
+			return;
+		}
+	}
+	targetPageTitle = "WatchTogether";
+	applyPageTitle();
+}
+
+function startTitleGuard() {
+	if (titleObserver || !document.head)
+		return;
+	titleObserver = new MutationObserver(() => {
+		applyPageTitle();
+	});
+	titleObserver.observe(document.head, {
+		childList: true,
+		subtree: true,
+		characterData: true
+	});
+	document.addEventListener("yt-navigate-finish", applyPageTitle);
+	document.addEventListener("yt-page-data-updated", applyPageTitle);
+	applyPageTitle();
+}
+
 function refreshPlaylistCount() {
 	if (playingID < 0)
 		playlistCountInfo.innerHTML = sanitizePolicy.createHTML(`- / ${serverPlaylist.length}`);
@@ -285,6 +322,8 @@ function rebuildPlaylist() {
 					author.innerHTML = sanitizePolicy.createHTML(data.author_name);
 					// cache data for less html request
 					cacheVideoInfo[videoID] = { title: data.title, author: data.author_name };
+					if (i == playingID)
+						updatePageTitle();
 				});
 		}
 		else {
@@ -297,6 +336,7 @@ function rebuildPlaylist() {
 		$playlistContainer.innerHTML = sanitizePolicy.createHTML("Search and add videos to playlist");
 	
 	refreshPlaylistCount();
+	updatePageTitle();
 }
 
 function isPlaylistManagerOpen() {
@@ -675,6 +715,7 @@ function onReceive(e) {
 			for (let i = 0; i < playlistObjs.length; i++)
 				updatePlaylistOverlay(i);
 			refreshPlaylistCount();
+			updatePageTitle();
 			
 			if (playingID >= 0)
 				ytPlayer.cueVideoById(serverPlaylist[playingID].vid);
@@ -1939,7 +1980,8 @@ if (watchTogetherIP != null) {
 	}
 	
 	initCheck = setInterval(() => {
-		document.title = "Watch Together Extension";
+		startTitleGuard();
+		updatePageTitle();
 		ytPlayer = document.getElementById("movie_player");
 		if (ytPlayer != undefined && !ytPlayerReady) {
 			ytPlayer.addEventListener("onStateChange", onPlayerStateChanged);
