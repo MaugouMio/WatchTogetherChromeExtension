@@ -302,6 +302,35 @@ function isPlaylistManagerOpen() {
 	return typeof playlistManagerMask !== "undefined" && playlistManagerMask.style.visibility === "visible";
 }
 
+function isAddSongsOpen() {
+	return typeof addSongsModal !== "undefined" && addSongsModal.style.display === "flex";
+}
+
+function openAddSongsModal() {
+	if (typeof addSongsModal === "undefined")
+		return;
+	addSongsModal.style.display = "flex";
+	if (typeof addSongsButton !== "undefined")
+		addSongsButton.classList.add("active");
+	if (typeof $urlInput !== "undefined")
+		$urlInput.focus();
+}
+
+function closeAddSongsModal() {
+	if (typeof addSongsModal === "undefined")
+		return;
+	addSongsModal.style.display = "none";
+	if (typeof addSongsButton !== "undefined")
+		addSongsButton.classList.remove("active");
+}
+
+function toggleAddSongsModal() {
+	if (isAddSongsOpen())
+		closeAddSongsModal();
+	else
+		openAddSongsModal();
+}
+
 function updateActivePlaylistBar() {
 	if (typeof activePlaylistNameText === "undefined")
 		return;
@@ -912,11 +941,11 @@ function showSearchResult(imageUrl, title, author) {
 		playlistPreviewItems.push(previewObj);
 	}
 	
+	if (typeof addSongsEmptyHint !== "undefined")
+		addSongsEmptyHint.style.display = "none";
+	$searchResultFrame.style.display = "flex";
 	$searchResultFrame.style.visibility = "visible";
-	$searchResultFrame.scrollIntoView({
-		behavior: "smooth",
-		block: "end"
-	});
+	openAddSongsModal();
 }
 
 function getParameterValue(parameterName) {
@@ -940,6 +969,14 @@ if (watchTogetherIP != null) {
 				soundSlider.value = msg.value;
 				soundVolumeText.innerHTML = sanitizePolicy.createHTML(`${msg.value}%`);
 				break;
+			case "init_opacity":
+				if (typeof addSongsOpacitySlider !== "undefined") {
+					let clamped = Math.max(20, Math.min(100, Math.round(msg.value)));
+					addSongsOpacitySlider.value = clamped;
+					addSongsOpacityText.textContent = `${clamped}%`;
+					addSongsModal.style.opacity = clamped / 100;
+				}
+				break;
 			case "export_bookmarks_fallback":
 				triggerBlobDownload(msg.html, msg.filename);
 				break;
@@ -956,6 +993,13 @@ if (watchTogetherIP != null) {
 		let renameInput = document.createElement("textarea");
 		renameInput.id = "rename-input";
 		renameInput.value = nickName;
+		renameInput.addEventListener("keydown", function(e) {
+			e.stopPropagation();
+			if (e.key === "Enter") {
+				e.preventDefault();
+				renameButton.click();
+			}
+		});
 		renameFrame.appendChild(renameInput);
 		
 		let renameButton = document.createElement("button");
@@ -1041,13 +1085,25 @@ if (watchTogetherIP != null) {
 		activePlaylistNameText.textContent = "Playlist: -";
 		activePlaylistBar.appendChild(activePlaylistNameText);
 
-		let managePlaylistsButton = document.createElement("button");
-		managePlaylistsButton.id = "manage-playlists-button";
-		managePlaylistsButton.textContent = "Playlists";
-		managePlaylistsButton.addEventListener("click", function() {
-			openPlaylistManager();
-		});
-		activePlaylistBar.appendChild(managePlaylistsButton);
+		let activePlaylistActions = document.createElement("div");
+		activePlaylistActions.id = "active-playlist-actions";
+		activePlaylistBar.appendChild(activePlaylistActions);
+
+			var addSongsButton = document.createElement("button");
+			addSongsButton.id = "add-songs-button";
+			addSongsButton.textContent = "Add Songs";
+			addSongsButton.addEventListener("click", function() {
+				toggleAddSongsModal();
+			});
+			activePlaylistActions.appendChild(addSongsButton);
+
+			let managePlaylistsButton = document.createElement("button");
+			managePlaylistsButton.id = "manage-playlists-button";
+			managePlaylistsButton.textContent = "Playlists";
+			managePlaylistsButton.addEventListener("click", function() {
+				openPlaylistManager();
+			});
+			activePlaylistActions.appendChild(managePlaylistsButton);
 
 	var playlistManagerMask = document.createElement("div");
 	playlistManagerMask.id = "playlist-manager-mask";
@@ -1334,6 +1390,10 @@ if (watchTogetherIP != null) {
 		var $urlInput = document.createElement("textarea");
 		$urlInput.id = "url-input";
 		$urlInput.rows = "1";
+		$urlInput.placeholder = "Paste YouTube video or playlist URL...";
+		$urlInput.addEventListener("keydown", function(e) {
+			e.stopPropagation();
+		});
 		searchField.appendChild($urlInput);
 		
 		var $searchVideoButton = document.createElement("button");
@@ -1453,12 +1513,12 @@ if (watchTogetherIP != null) {
 				addVideoOperationFrame.appendChild(interruptVideoButton);
 			
 			let playlistOperationFrame = document.createElement("button");
-			playlistOperationFrame.className = "search-operation";
+			playlistOperationFrame.className = "search-operation selection-group";
 			playlistOperationFrame.disabled = true;
 			$searchResultBasic.appendChild(playlistOperationFrame);
 		
 				let selectAllButton = document.createElement("button");
-				selectAllButton.className = "search-operation-button";
+				selectAllButton.className = "search-operation-button selection";
 				selectAllButton.innerHTML = sanitizePolicy.createHTML("Select All");
 				selectAllButton.addEventListener("click", function() {
 					for (let i = 0; i < playlistPreviewItems.length; i++)
@@ -1467,7 +1527,7 @@ if (watchTogetherIP != null) {
 				playlistOperationFrame.appendChild(selectAllButton);
 			
 				let deselectAllButton = document.createElement("button");
-				deselectAllButton.className = "search-operation-button";
+				deselectAllButton.className = "search-operation-button selection";
 				deselectAllButton.innerHTML = sanitizePolicy.createHTML("Deselect All");
 				deselectAllButton.addEventListener("click", function() {
 					for (let i = 0; i < playlistPreviewItems.length; i++)
@@ -1478,6 +1538,64 @@ if (watchTogetherIP != null) {
 		var $searchResultPreview = document.createElement("div");
 		$searchResultPreview.id = "playlist-preview";
 		$searchResultFrame.appendChild($searchResultPreview);
+
+	var addSongsModal = document.createElement("div");
+	addSongsModal.id = "add-songs-modal";
+
+		let addSongsHeader = document.createElement("div");
+		addSongsHeader.id = "add-songs-header";
+		addSongsModal.appendChild(addSongsHeader);
+
+			let addSongsHeaderTitle = document.createElement("h2");
+			addSongsHeaderTitle.id = "add-songs-header-title";
+			addSongsHeaderTitle.textContent = "Add Songs";
+			addSongsHeader.appendChild(addSongsHeaderTitle);
+
+			let addSongsCloseBtn = document.createElement("button");
+			addSongsCloseBtn.id = "add-songs-close-button";
+			addSongsCloseBtn.textContent = "✕";
+			addSongsCloseBtn.addEventListener("click", closeAddSongsModal);
+			addSongsHeader.appendChild(addSongsCloseBtn);
+
+		let addSongsBody = document.createElement("div");
+		addSongsBody.id = "add-songs-body";
+		addSongsModal.appendChild(addSongsBody);
+
+			addSongsBody.appendChild(searchField);
+
+			var addSongsEmptyHint = document.createElement("div");
+			addSongsEmptyHint.id = "add-songs-empty-hint";
+			addSongsEmptyHint.textContent = "Paste a YouTube video or playlist URL above and click Video or Playlist.";
+			addSongsBody.appendChild(addSongsEmptyHint);
+
+			addSongsBody.appendChild($searchResultFrame);
+
+		let addSongsFooter = document.createElement("div");
+		addSongsFooter.id = "add-songs-footer";
+		addSongsModal.appendChild(addSongsFooter);
+
+			let addSongsOpacityLabel = document.createElement("label");
+			addSongsOpacityLabel.htmlFor = "add-songs-opacity-slider";
+			addSongsOpacityLabel.textContent = "Opacity";
+			addSongsFooter.appendChild(addSongsOpacityLabel);
+
+			var addSongsOpacitySlider = document.createElement("input");
+			addSongsOpacitySlider.id = "add-songs-opacity-slider";
+			addSongsOpacitySlider.type = "range";
+			addSongsOpacitySlider.min = "20";
+			addSongsOpacitySlider.max = "100";
+			addSongsOpacitySlider.value = "100";
+			addSongsOpacitySlider.addEventListener("input", function() {
+				addSongsOpacityText.textContent = `${this.value}%`;
+				addSongsModal.style.opacity = this.value / 100;
+				window.postMessage({"type": "add_songs_opacity", "value": Number(this.value)});
+			});
+			addSongsFooter.appendChild(addSongsOpacitySlider);
+
+			var addSongsOpacityText = document.createElement("span");
+			addSongsOpacityText.id = "add-songs-opacity-text";
+			addSongsOpacityText.textContent = "100%";
+			addSongsFooter.appendChild(addSongsOpacityText);
 		
 	
 	var rightClickMenu = document.createElement("div");
@@ -1546,9 +1664,15 @@ if (watchTogetherIP != null) {
 	// =================================================================================
 	
 	document.addEventListener("keydown", function(event) {
-		if (event.code == "Escape" && isPlaylistManagerOpen()) {
-			closePlaylistManager();
-			return;
+		if (event.code == "Escape") {
+			if (isPlaylistManagerOpen()) {
+				closePlaylistManager();
+				return;
+			}
+			if (isAddSongsOpen()) {
+				closeAddSongsModal();
+				return;
+			}
 		}
 		if (event.code == "KeyN" || event.code == "KeyI" || event.code == "KeyT") {  // Shift+N / I / T on youtube is nextVideo / miniPlayer / sizeControl
 			let tag = document.activeElement ? document.activeElement.tagName.toLowerCase() : "";
@@ -1603,6 +1727,7 @@ if (watchTogetherIP != null) {
 		document.body.appendChild(settingButton);
 		document.body.appendChild(settingFrame);
 		document.body.appendChild(playlistManagerMask);
+		document.body.appendChild(addSongsModal);
 		
 		topBar.innerHTML = sanitizePolicy.createHTML("");
 		topBar.appendChild($ipInfo);
@@ -1617,7 +1742,6 @@ if (watchTogetherIP != null) {
 		rightFrame.appendChild(playlistCountInfo);
 		
 		belowFrame.style.visibility = "hidden";
-		belowFrame.prepend(searchField, $searchResultFrame);
 		
 		nextButton?.parentElement.removeChild(nextButton);
 		miniPlayerButton?.parentElement.removeChild(miniPlayerButton);

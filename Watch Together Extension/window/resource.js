@@ -11,6 +11,13 @@ function setSoundVolume(volume) {
 
 
 
+function setAddSongsOpacity(opacity) {
+	let clamped = Math.max(0.2, Math.min(1, Number(opacity) || 1));
+	chrome.storage.sync.set({ watchTogetherAddSongsOpacity: clamped });
+}
+
+
+
 // get the setting data in storage
 async function fetchData() {
 	chrome.storage.sync.get(null, (storage) => {
@@ -20,6 +27,9 @@ async function fetchData() {
 			setSoundVolume(storage.watchTogetherSoundVolume);
 		
 		window.postMessage({"type": "init_volume", "value": soundVolume * 100});
+
+		let opacity = storage.watchTogetherAddSongsOpacity === undefined ? 1 : storage.watchTogetherAddSongsOpacity;
+		window.postMessage({"type": "init_opacity", "value": opacity * 100});
 	});
 }
 window.addEventListener("load", () => {
@@ -39,6 +49,9 @@ window.addEventListener("message", (event) => {
 			break;
 		case "sound_volume":
 			setSoundVolume(msg.value / 100);
+			break;
+		case "add_songs_opacity":
+			setAddSongsOpacity(msg.value / 100);
 			break;
 		case "export_bookmarks":
 			chrome.runtime.sendMessage({
