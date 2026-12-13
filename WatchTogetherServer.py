@@ -18,6 +18,7 @@ import json
 import time
 import random
 import re
+import uuid
 
 
 
@@ -31,13 +32,46 @@ PLAYMODE = {
 
 
 # playlist data
-def GetListPacket(play_id, current_list, pin, update_only = True):
+def GetListPacket(play_id, current_list, pin, update_only = True, playlist_id = None, playlist_name = None):
 	return json.dumps({
 		"type": "list",
 		"id": play_id,
+		"playlist_id": playlist_id,
+		"playlist_name": playlist_name,
 		"playlist": current_list,
 		"pin": pin,
 		"update_only": update_only
+	})
+# available playlists summary
+def GetPlaylistsPacket(playlists, current_playlist_id):
+	return json.dumps({
+		"type": "playlists",
+		"current_id": current_playlist_id,
+		"list": [
+			{
+				"id": pl["id"],
+				"name": pl["name"],
+				"count": len(pl["playlist"])
+			}
+			for pl in playlists.values()
+		]
+	})
+# preview content for a specific playlist
+def GetPlaylistPreviewPacket(playlist_obj):
+	if playlist_obj is None:
+		return json.dumps({
+			"type": "playlist_preview",
+			"id": "",
+			"name": "",
+			"playlist": [],
+			"has_pin": False
+		})
+	return json.dumps({
+		"type": "playlist_preview",
+		"id": playlist_obj["id"],
+		"name": playlist_obj["name"],
+		"playlist": playlist_obj["playlist"],
+		"has_pin": playlist_obj.get("has_pin", False)
 	})
 # add videos to playlist at specific pos
 def GetAddPacket(play_id, pos, add_list, update_only = True):
@@ -127,24 +161,79 @@ def GetUserIDPacket(id):
 
 
 
+def generate_playlist_id(playlists):
+	while True:
+		pid = uuid.uuid4().hex[:8]
+		if pid not in playlists:
+			return pid
+
+def normalize_play_state(state):
+	if "playlists" not in state or not isinstance(state["playlists"], dict) or len(state["playlists"]) == 0:
+		old_playlist = state.pop("playlist", [])
+		old_has_pin = state.pop("has_pin", False)
+		default_id = generate_playlist_id({})
+		state["playlists"] = {
+			default_id: {
+				"id": default_id,
+				"name": "Default",
+				"playlist": old_playlist,
+				"has_pin": old_has_pin
+			}
+		}
+		state["current_playlist_id"] = default_id
+	else:
+		# ensure each playlist entry has required fields
+		for pid, pl in list(state["playlists"].items()):
+			pl.setdefault("id", pid)
+			pl.setdefault("name", f"Playlist {pid}")
+			pl.setdefault("playlist", [])
+			pl.setdefault("has_pin", False)
+		state.pop("playlist", None)
+		state.pop("has_pin", None)
+
+	if state.get("current_playlist_id") not in state["playlists"]:
+		state["current_playlist_id"] = next(iter(state["playlists"]))
+
+	active_pl = state["playlists"][state["current_playlist_id"]]
+	if state.get("current_id", -1) >= len(active_pl["playlist"]):
+		state["current_id"] = -1
+		state["start_time"] = 0
+		state["pause_time"] = 0
+	return state
+
+def get_active_playlist():
+	return play_state["playlists"][play_state["current_playlist_id"]]
+
+def save_state():
+	with open("history.json", "w", encoding="utf8") as f:
+		f.write(json.dumps(play_state))
+
 # load last server state
 if os.path.isfile("history.json"):
 	with open("history.json", "r", encoding="utf8") as f:
-		play_state = json.loads(f.read())
+		play_state = normalize_play_state(json.loads(f.read()))
 else:
+	default_pid = generate_playlist_id({})
 	play_state = {
 		"current_id": -1,
 		"start_time": 0,
 		"pause_time": 0,
 		"playback_rate": 1,
 		"self_loop": False,
-		"playlist": [
-			{"vid": "3cJzGD9xkzg", "user": "server", "invalid": ""},
-			{"vid": "lAM3diipp7Y", "user": "server", "invalid": ""}
-		],
+		"current_playlist_id": default_pid,
+		"playlists": {
+			default_pid: {
+				"id": default_pid,
+				"name": "Default",
+				"playlist": [
+					{"vid": "3cJzGD9xkzg", "user": "server", "invalid": ""},
+					{"vid": "lAM3diipp7Y", "user": "server", "invalid": ""}
+				],
+				"has_pin": False
+			}
+		},
 		"playlist_info_cache": {},
-		"playmode": PLAYMODE["DEFAULT"],
-		"has_pin": False
+		"playmode": PLAYMODE["DEFAULT"]
 	}
 	
 # load config
@@ -156,8 +245,7 @@ if os.path.isfile("config.json"):
 
 
 def OnExit():
-	with open("history.json", "w", encoding="utf8") as f:
-		f.write(json.dumps(play_state))
+	save_state()
 		
 if os.name == "nt":  # is windows
 	try:
@@ -186,17 +274,22 @@ elif os.name == "posix":  # is linux
 user_idx = 0
 USERS = dict()
 
+async def broadcast(packet):
+	if len(USERS) > 0:
+		await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+
 async def process_new(websocket):
 	await process(websocket, None)
 
 async def process(websocket, path):
 	global user_idx
 	
-	def MovePlaylist(from_id, to_id):
-		targetVideo = play_state["playlist"][from_id]
+	def MovePlaylist(active_pl, from_id, to_id):
+		pl = active_pl["playlist"]
+		targetVideo = pl[from_id]
 		if from_id < to_id:
 			for i in range(from_id, to_id):
-				play_state["playlist"][i] = play_state["playlist"][i + 1]
+				pl[i] = pl[i + 1]
 				
 			if play_state["current_id"] == from_id:
 				play_state["current_id"] = to_id
@@ -204,34 +297,35 @@ async def process(websocket, path):
 				play_state["current_id"] -= 1
 		else:
 			for i in range(from_id, to_id, -1):
-				play_state["playlist"][i] = play_state["playlist"][i - 1]
+				pl[i] = pl[i - 1]
 				
 			if play_state["current_id"] == from_id:
 				play_state["current_id"] = to_id
 			elif play_state["current_id"] >= to_id and play_state["current_id"] < from_id:
 				play_state["current_id"] += 1
-		play_state["playlist"][to_id] = targetVideo
+		pl[to_id] = targetVideo
 	
 	
 	
 	try:
 		USERS[websocket] = {"name": "Anonymous", "id": -1}
 		
-		await websocket.send(GetListPacket(play_state["current_id"], play_state["playlist"], play_state["has_pin"], False))
+		active_pl = get_active_playlist()
+		await websocket.send(GetListPacket(play_state["current_id"], active_pl["playlist"], active_pl["has_pin"], False, active_pl["id"], active_pl["name"]))
 		await websocket.send(GetPlayModePacket(play_state["playmode"], play_state["self_loop"]))
 		async for message in websocket:
 			data = json.loads(message)
 			print("[{0}] {1}".format(USERS[websocket]["id"], data))
 			protocol = data["type"]
+			active_pl = get_active_playlist()
 			if protocol == "load":
-				if data["id"] >= 0 and data["id"] < len(play_state["playlist"]):
+				if data["id"] >= 0 and data["id"] < len(active_pl["playlist"]):
 					play_state["current_id"] = data["id"]
 					play_state["start_time"] = 0
 					play_state["pause_time"] = 0
 					play_state["self_loop"] = False  # client will automatically remove loop state after loading a new video
 					# broadcast load video
-					packet = GetLoadPacket(play_state["current_id"])
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetLoadPacket(play_state["current_id"]))
 			elif protocol == "ready":
 				if data["id"] == play_state["current_id"]:
 					if play_state["start_time"] == 0:
@@ -246,15 +340,13 @@ async def process(websocket, path):
 					if play_state["pause_time"] == 0:
 						play_state["pause_time"] = time.time()
 						# broadcast pause
-						packet = GetPlayPacket(play_state["current_id"], (play_state["pause_time"] - play_state["start_time"]) * play_state["playback_rate"], play_state["playback_rate"], True)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetPlayPacket(play_state["current_id"], (play_state["pause_time"] - play_state["start_time"]) * play_state["playback_rate"], play_state["playback_rate"], True))
 			elif protocol == "play":
 				if data["id"] == play_state["current_id"]:
-					if "invalid" in play_state["playlist"][play_state["current_id"]]:
-						play_state["playlist"][play_state["current_id"]]["invalid"] = ""
+					if "invalid" in active_pl["playlist"][play_state["current_id"]]:
+						active_pl["playlist"][play_state["current_id"]]["invalid"] = ""
 						# broadcast video invalid state
-						packet = GetInvalidPacket(play_state["current_id"], "")
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetInvalidPacket(play_state["current_id"], ""))
 						
 					client_played_time = data["time"]
 					current_time = time.time()
@@ -262,26 +354,23 @@ async def process(websocket, path):
 						play_state["pause_time"] = 0  # force start playing
 						play_state["start_time"] = current_time - client_played_time / play_state["playback_rate"]
 						# broadcast seek to time
-						packet = GetPlayPacket(play_state["current_id"], client_played_time, play_state["playback_rate"], False)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetPlayPacket(play_state["current_id"], client_played_time, play_state["playback_rate"], False))
 			elif protocol == "end":
 				if data["id"] == play_state["current_id"]:
 					if "error" in data:
 						invalid_by_user = USERS[websocket]["name"]
-						play_state["playlist"][play_state["current_id"]]["invalid"] = invalid_by_user
+						active_pl["playlist"][play_state["current_id"]]["invalid"] = invalid_by_user
 						# broadcast video invalid state
-						packet = GetInvalidPacket(play_state["current_id"], invalid_by_user)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetInvalidPacket(play_state["current_id"], invalid_by_user))
 						
 					play_state["start_time"] = 0
 					play_state["pause_time"] = 0
 					if play_state["self_loop"]:
 						# broadcast seek to start
-						packet = GetPlayPacket(play_state["current_id"], 0, play_state["playback_rate"], False)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetPlayPacket(play_state["current_id"], 0, play_state["playback_rate"], False))
 					else:
 						if play_state["playmode"] == PLAYMODE["RANDOM"]:
-							rand_range = (len(play_state["playlist"]) - 1) if play_state["has_pin"] else len(play_state["playlist"])
+							rand_range = (len(active_pl["playlist"]) - 1) if active_pl["has_pin"] else len(active_pl["playlist"])
 							if rand_range <= 1:
 								play_state["current_id"] = -1  # no available random videos, stop playing
 							else:
@@ -290,19 +379,20 @@ async def process(websocket, path):
 								play_state["current_id"] = temp_list[random.randint(0, len(temp_list) - 2)]  # random except the last element (play_state["current_id"])
 						else:
 							play_state["current_id"] += 1
-							if play_state["current_id"] >= len(play_state["playlist"]):
+							if play_state["current_id"] >= len(active_pl["playlist"]):
 								if play_state["playmode"] == PLAYMODE["DEFAULT"]:
 									play_state["current_id"] = -1  # stop playing
 								elif play_state["playmode"] == PLAYMODE["LOOP"]:
 									play_state["current_id"] = 0
 						
 						# delay a little bit and broadcast the next video load msg
+						active_pl_id_before_sleep = play_state["current_playlist_id"]
 						await asyncio.sleep(2)
-						packet = GetLoadPacket(play_state["current_id"])
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						if play_state["current_playlist_id"] == active_pl_id_before_sleep:
+							await broadcast(GetLoadPacket(play_state["current_id"]))
 						
 			elif protocol == "add":
-				wasPlaylistEmpty = len(play_state["playlist"]) == 0
+				wasPlaylistEmpty = len(active_pl["playlist"]) == 0
 				user_name = USERS[websocket]["name"]
 				if data["mode"] == 2:  # interrupt
 					insert_pos = max(play_state["current_id"], 0)
@@ -312,55 +402,53 @@ async def process(websocket, path):
 				elif data["mode"] == 1:  # insert next
 					insert_pos = play_state["current_id"] + 1  # add to head while not playing
 				else:  # add to tail
-					if play_state["has_pin"]:
-						if play_state["current_id"] == len(play_state["playlist"]) - 1:
+					if active_pl["has_pin"]:
+						if play_state["current_id"] == len(active_pl["playlist"]) - 1:
 							play_state["current_id"] += len(data["vid"])
-						insert_pos = len(play_state["playlist"]) - 1
+						insert_pos = len(active_pl["playlist"]) - 1
 					else:
-						insert_pos = len(play_state["playlist"])
+						insert_pos = len(active_pl["playlist"])
 					
 				insert_list = [{"vid": vid, "user": user_name, "invalid": ""} for vid in data["vid"]]
-				play_state["playlist"][insert_pos:insert_pos] = insert_list
+				active_pl["playlist"][insert_pos:insert_pos] = insert_list
 					
 				# broadcast added videos
 				if wasPlaylistEmpty or data["mode"] == 2:
 					play_state["current_id"] = max(play_state["current_id"], 0)
-					packet = GetAddPacket(play_state["current_id"], insert_pos, insert_list, False)
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetAddPacket(play_state["current_id"], insert_pos, insert_list, False))
 				else:
-					packet = GetAddPacket(play_state["current_id"], insert_pos, insert_list)
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetAddPacket(play_state["current_id"], insert_pos, insert_list))
+				await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
 			elif protocol == "remove":
 				target_id = data["id"]
-				if target_id >= 0 and target_id < len(play_state["playlist"]):
-					if target_id == len(play_state["playlist"]) - 1:
-						play_state["has_pin"] = False
+				if target_id >= 0 and target_id < len(active_pl["playlist"]):
+					if target_id == len(active_pl["playlist"]) - 1:
+						active_pl["has_pin"] = False
 						
-					del play_state["playlist"][target_id]
+					del active_pl["playlist"][target_id]
 					if target_id == play_state["current_id"]:
 						# load next video
 						play_state["start_time"] = 0
 						play_state["pause_time"] = 0
 						play_state["self_loop"] = False  # client will automatically remove loop state after loading a new video
-						if play_state["current_id"] >= len(play_state["playlist"]):
+						if play_state["current_id"] >= len(active_pl["playlist"]):
 							play_state["current_id"] = -1
 						# broadcast new playlist and force load new video
-						packet = GetRemovePacket(play_state["current_id"], target_id, False)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetRemovePacket(play_state["current_id"], target_id, False))
 					else:
 						if target_id < play_state["current_id"]:
 							play_state["current_id"] -= 1
 						# broadcast new playlist
-						packet = GetRemovePacket(play_state["current_id"], target_id)
-						await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+						await broadcast(GetRemovePacket(play_state["current_id"], target_id))
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
 			elif protocol == "move":
 				from_id = data["from"]
 				to_id = data["to"]
-				if not play_state["has_pin"] or (from_id < len(play_state["playlist"]) - 1 and to_id < len(play_state["playlist"]) - 1):
-					if from_id >= 0 and from_id < len(play_state["playlist"]) and to_id >= 0 and to_id < len(play_state["playlist"]):
+				if not active_pl["has_pin"] or (from_id < len(active_pl["playlist"]) - 1 and to_id < len(active_pl["playlist"]) - 1):
+					if from_id >= 0 and from_id < len(active_pl["playlist"]) and to_id >= 0 and to_id < len(active_pl["playlist"]):
 						need_update = False
 						if from_id != to_id:
-							MovePlaylist(from_id, to_id)
+							MovePlaylist(active_pl, from_id, to_id)
 							need_update = True
 							
 						no_reload = True
@@ -374,30 +462,100 @@ async def process(websocket, path):
 							
 						if need_update:
 							# broadcast new playlist
-							packet = GetMovePacket(play_state["current_id"], from_id, to_id, no_reload)
-							await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+							await broadcast(GetMovePacket(play_state["current_id"], from_id, to_id, no_reload))
 			elif protocol == "clear":
-				play_state["playlist"].clear()
+				active_pl["playlist"].clear()
 				play_state["start_time"] = 0
 				play_state["pause_time"] = 0
 				play_state["current_id"] = -1
 				play_state["self_loop"] = False  # client will automatically remove loop state after loading a new video
-				play_state["has_pin"] = False
+				active_pl["has_pin"] = False
 				# broadcast new playlist and force load new video
-				packet = GetListPacket(play_state["current_id"], play_state["playlist"], play_state["has_pin"], False)
-				await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+				await broadcast(GetListPacket(play_state["current_id"], active_pl["playlist"], active_pl["has_pin"], False, active_pl["id"], active_pl["name"]))
+				await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
 			elif protocol == "pin":
 				pin_id = data["id"]
 				if pin_id >= 0:
-					if not play_state["has_pin"] or pin_id != len(play_state["playlist"]) - 1:
-						play_state["has_pin"] = True
-						MovePlaylist(pin_id, len(play_state["playlist"]) - 1)
-				elif play_state["has_pin"]:
-					play_state["has_pin"] = False
+					if not active_pl["has_pin"] or pin_id != len(active_pl["playlist"]) - 1:
+						active_pl["has_pin"] = True
+						MovePlaylist(active_pl, pin_id, len(active_pl["playlist"]) - 1)
+				elif active_pl["has_pin"]:
+					active_pl["has_pin"] = False
 					
 				# broadcast new playlist
-				packet = GetPinPacket(play_state["current_id"], pin_id)
-				await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+				await broadcast(GetPinPacket(play_state["current_id"], pin_id))
+			
+			elif protocol == "get_playlists":
+				await websocket.send(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
+			elif protocol == "preview_playlist":
+				target_pid = data.get("id", "")
+				await websocket.send(GetPlaylistPreviewPacket(play_state["playlists"].get(target_pid)))
+			elif protocol == "create_playlist":
+				name = str(data.get("name", "")).strip()
+				if name:
+					new_pid = generate_playlist_id(play_state["playlists"])
+					play_state["playlists"][new_pid] = {
+						"id": new_pid,
+						"name": name,
+						"playlist": [],
+						"has_pin": False
+					}
+					save_state()
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
+			elif protocol == "duplicate_playlist":
+				source_pid = data.get("id", "")
+				if source_pid in play_state["playlists"]:
+					source_pl = play_state["playlists"][source_pid]
+					new_pid = generate_playlist_id(play_state["playlists"])
+					new_videos = [
+						{"vid": v["vid"], "user": v["user"], "invalid": v.get("invalid", "")}
+						for v in source_pl["playlist"]
+					]
+					play_state["playlists"][new_pid] = {
+						"id": new_pid,
+						"name": f"Copy - {source_pl['name']}",
+						"playlist": new_videos,
+						"has_pin": source_pl.get("has_pin", False)
+					}
+					save_state()
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
+			elif protocol == "rename_playlist":
+				target_pid = data.get("id", "")
+				new_name = str(data.get("name", "")).strip()
+				if target_pid in play_state["playlists"] and new_name:
+					play_state["playlists"][target_pid]["name"] = new_name
+					save_state()
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
+			elif protocol == "delete_playlist":
+				target_pid = data.get("id", "")
+				if target_pid in play_state["playlists"] and len(play_state["playlists"]) > 1:
+					was_active = (target_pid == play_state["current_playlist_id"])
+					del play_state["playlists"][target_pid]
+					if was_active:
+						next_pid = next(iter(play_state["playlists"]))
+						play_state["current_playlist_id"] = next_pid
+						next_pl = get_active_playlist()
+						play_state["current_id"] = 0 if len(next_pl["playlist"]) > 0 else -1
+						play_state["start_time"] = 0
+						play_state["pause_time"] = 0
+						play_state["self_loop"] = False
+						await broadcast(GetListPacket(play_state["current_id"], next_pl["playlist"], next_pl["has_pin"], False, next_pl["id"], next_pl["name"]))
+						await broadcast(GetPlayModePacket(play_state["playmode"], play_state["self_loop"]))
+					save_state()
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
+			elif protocol == "switch_playlist":
+				target_pid = data.get("id", "")
+				if target_pid in play_state["playlists"] and target_pid != play_state["current_playlist_id"]:
+					play_state["current_playlist_id"] = target_pid
+					next_pl = get_active_playlist()
+					play_state["current_id"] = 0 if len(next_pl["playlist"]) > 0 else -1
+					play_state["start_time"] = 0
+					play_state["pause_time"] = 0
+					play_state["self_loop"] = False
+					save_state()
+					await broadcast(GetListPacket(play_state["current_id"], next_pl["playlist"], next_pl["has_pin"], False, next_pl["id"], next_pl["name"]))
+					await broadcast(GetPlayModePacket(play_state["playmode"], play_state["self_loop"]))
+					await broadcast(GetPlaylistsPacket(play_state["playlists"], play_state["current_playlist_id"]))
 			
 			elif protocol == "search":
 				try:
@@ -423,8 +581,7 @@ async def process(websocket, path):
 				if data["mode"] != play_state["playmode"]:
 					play_state["playmode"] = data["mode"]
 					# broadcast new play_state["playmode"]
-					packet = GetPlayModePacket(play_state["playmode"], play_state["self_loop"])
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetPlayModePacket(play_state["playmode"], play_state["self_loop"]))
 			elif protocol == "rate":
 				if abs(data["rate"] - play_state["playback_rate"]) > 0.01:
 					# always make [(current_time - play_state["start_time"]) * play_state["playback_rate"]] == video play time
@@ -438,14 +595,12 @@ async def process(websocket, path):
 						play_state["start_time"] = current_time - video_time / play_state["playback_rate"]
 						
 					# broadcast new playback rate using play packet
-					packet = GetPlayPacket(play_state["current_id"], video_time, play_state["playback_rate"], play_state["pause_time"] > 0)
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetPlayPacket(play_state["current_id"], video_time, play_state["playback_rate"], play_state["pause_time"] > 0))
 			elif protocol == "loop":
 				if data["state"] != play_state["self_loop"]:
 					play_state["self_loop"] = data["state"]
 					# broadcast new loop state using play_state["playmode"] packet
-					packet = GetPlayModePacket(play_state["playmode"], play_state["self_loop"])
-					await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+					await broadcast(GetPlayModePacket(play_state["playmode"], play_state["self_loop"]))
 					
 			elif protocol == "name":
 				USERS[websocket]["name"] = data["name"]
@@ -464,8 +619,7 @@ async def process(websocket, path):
 					await websocket.send(GetUserIDPacket(USERS[websocket]["id"]))
 						
 				# broadcast to all users
-				packet = GetUserListPacket(list(USERS.values()))
-				await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+				await broadcast(GetUserListPacket(list(USERS.values())))
 				
 	except Exception as error:
 		print("[{0}] error: {1}".format(USERS[websocket]["id"], error))
@@ -481,8 +635,7 @@ async def process(websocket, path):
 		
 	del USERS[websocket]
 	if len(USERS) > 0:
-		packet = GetUserListPacket(list(USERS.values()))
-		await asyncio.wait([asyncio.create_task(user.send(packet)) for user in USERS])
+		await broadcast(GetUserListPacket(list(USERS.values())))
 
 
 

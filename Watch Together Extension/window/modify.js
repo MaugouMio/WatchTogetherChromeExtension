@@ -41,6 +41,12 @@ var serverSelfLoop = false;
 var serverHasPin = false;
 var cacheVideoInfo = {};
 
+var currentPlaylistId = "";
+var currentPlaylistName = "";
+var serverPlaylists = [];
+var selectedPreviewPlaylistId = "";
+var previewPlaylistData = null;
+
 var userList = [];
 var selfUserID;
 var userListFolded = false;
@@ -291,11 +297,218 @@ function rebuildPlaylist() {
 	
 	refreshPlaylistCount();
 }
+
+function isPlaylistManagerOpen() {
+	return typeof playlistManagerMask !== "undefined" && playlistManagerMask.style.visibility === "visible";
+}
+
+function updateActivePlaylistBar() {
+	if (typeof activePlaylistNameText === "undefined")
+		return;
+	let matched = serverPlaylists.find(pl => pl.id === currentPlaylistId);
+	let displayName = matched ? matched.name : currentPlaylistName;
+	activePlaylistNameText.textContent = displayName ? `Playlist: ${displayName}` : "Playlist: -";
+	activePlaylistNameText.title = currentPlaylistId ? `ID: ${currentPlaylistId}` : "";
+}
+
+function renderPlaylistManagerList() {
+	if (typeof pmPlaylistList === "undefined")
+		return;
+	pmPlaylistList.innerHTML = sanitizePolicy.createHTML("");
+	if (serverPlaylists.length === 0) {
+		let emptyHint = document.createElement("div");
+		emptyHint.className = "pm-empty-hint";
+		emptyHint.textContent = "No playlists on server.";
+		pmPlaylistList.appendChild(emptyHint);
+		return;
+	}
+
+	for (let i = 0; i < serverPlaylists.length; i++) {
+		const pl = serverPlaylists[i];
+		let item = document.createElement("button");
+		item.className = "pm-playlist-item";
+		if (pl.id === selectedPreviewPlaylistId)
+			item.classList.add("selected");
+		if (pl.id === currentPlaylistId)
+			item.classList.add("active-room");
+		item.addEventListener("click", function() {
+			if (selectedPreviewPlaylistId !== pl.id) {
+				selectedPreviewPlaylistId = pl.id;
+				previewPlaylistData = null;
+				renderPlaylistManagerList();
+				renderPlaylistPreviewLoading(pl);
+				sendMsg({"type": "preview_playlist", "id": pl.id});
+			}
+		});
+
+		let topRow = document.createElement("div");
+		topRow.className = "pm-playlist-item-top";
+		item.appendChild(topRow);
+
+		let nameSpan = document.createElement("span");
+		nameSpan.className = "pm-playlist-item-name";
+		nameSpan.textContent = pl.name;
+		topRow.appendChild(nameSpan);
+
+		if (pl.id === currentPlaylistId) {
+			let activeBadge = document.createElement("span");
+			activeBadge.className = "pm-badge";
+			activeBadge.textContent = "Playing";
+			topRow.appendChild(activeBadge);
+		}
+
+		let metaRow = document.createElement("div");
+		metaRow.className = "pm-playlist-item-meta";
+		metaRow.textContent = `${pl.count} clip(s) · ID: ${pl.id}`;
+		item.appendChild(metaRow);
+
+		pmPlaylistList.appendChild(item);
+	}
+}
+
+function updatePreviewActionButtons() {
+	if (typeof pmSwitchBtn === "undefined")
+		return;
+	let hasSelection = selectedPreviewPlaylistId !== "" && serverPlaylists.some(pl => pl.id === selectedPreviewPlaylistId);
+	let isActive = selectedPreviewPlaylistId === currentPlaylistId;
+
+	pmSwitchBtn.disabled = !hasSelection || isActive;
+	pmSwitchBtn.textContent = isActive ? "Current Playlist" : "Switch to Playlist";
+	pmDuplicateBtn.disabled = !hasSelection;
+	pmRenameBtn.disabled = !hasSelection;
+	pmDeleteBtn.disabled = !hasSelection || serverPlaylists.length <= 1;
+}
+
+function renderPlaylistPreviewLoading(plMeta) {
+	if (typeof pmPreviewTitle === "undefined")
+		return;
+	pmRenameRow.style.display = "none";
+	pmPreviewTitle.textContent = plMeta ? plMeta.name : "-";
+	pmPreviewMeta.textContent = plMeta ? `ID: ${plMeta.id} · Loading...` : "";
+	pmPreviewList.innerHTML = sanitizePolicy.createHTML("");
+	let loadingHint = document.createElement("div");
+	loadingHint.className = "pm-empty-hint";
+	loadingHint.textContent = "Loading playlist contents...";
+	pmPreviewList.appendChild(loadingHint);
+	updatePreviewActionButtons();
+}
+
+function renderPlaylistPreview(data) {
+	if (typeof pmPreviewTitle === "undefined")
+		return;
+	pmRenameRow.style.display = "none";
+	if (!data || !data.id) {
+		pmPreviewTitle.textContent = "Select a playlist";
+		pmPreviewMeta.textContent = "";
+		pmPreviewList.innerHTML = sanitizePolicy.createHTML("");
+		updatePreviewActionButtons();
+		return;
+	}
+
+	pmPreviewTitle.textContent = data.name;
+	pmPreviewMeta.textContent = `ID: ${data.id} · ${data.playlist.length} clip(s)`;
+	pmPreviewList.innerHTML = sanitizePolicy.createHTML("");
+	updatePreviewActionButtons();
+
+	if (data.playlist.length === 0) {
+		let emptyHint = document.createElement("div");
+		emptyHint.className = "pm-empty-hint";
+		emptyHint.textContent = "This playlist is empty.";
+		pmPreviewList.appendChild(emptyHint);
+		return;
+	}
+
+	for (let i = 0; i < data.playlist.length; i++) {
+		const entry = data.playlist[i];
+		const videoID = entry.vid;
+
+		let row = document.createElement("div");
+		row.className = "pm-preview-video";
+
+		let indexEl = document.createElement("span");
+		indexEl.className = "pm-preview-index";
+		indexEl.textContent = `${i + 1}`;
+		row.appendChild(indexEl);
+
+		let thumb = document.createElement("img");
+		thumb.className = "pm-preview-thumb";
+		thumb.src = `https://i.ytimg.com/vi/${videoID}/default.jpg`;
+		row.appendChild(thumb);
+
+		let info = document.createElement("div");
+		info.className = "pm-preview-info";
+		row.appendChild(info);
+
+		let titleEl = document.createElement("div");
+		titleEl.className = "pm-preview-video-title";
+		titleEl.textContent = videoID;
+		info.appendChild(titleEl);
+
+		let subEl = document.createElement("div");
+		subEl.className = "pm-preview-video-sub";
+		let tags = [`by ${entry.user}`];
+		if (data.has_pin && i === data.playlist.length - 1)
+			tags.push("Pinned");
+		if (entry.invalid)
+			tags.push(`Invalid (${entry.invalid})`);
+		subEl.textContent = tags.join(" · ");
+		info.appendChild(subEl);
+
+		let cacheData = cacheVideoInfo[videoID];
+		if (cacheData === undefined) {
+			fetch(`https://noembed.com/embed?dataType=json&url=https://www.youtube.com/watch?v=${videoID}`)
+				.then(res => res.json())
+				.then(vdata => {
+					if (vdata && vdata.title) {
+						titleEl.textContent = vdata.title;
+						subEl.textContent = `${vdata.author_name} · ${tags.join(" · ")}`;
+						cacheVideoInfo[videoID] = { title: vdata.title, author: vdata.author_name };
+					}
+				})
+				.catch(() => {});
+		}
+		else {
+			titleEl.textContent = cacheData.title;
+			subEl.textContent = `${cacheData.author} · ${tags.join(" · ")}`;
+		}
+
+		pmPreviewList.appendChild(row);
+	}
+}
+
+function openPlaylistManager() {
+	if (typeof playlistManagerMask === "undefined")
+		return;
+	playlistManagerMask.style.visibility = "visible";
+	if (!selectedPreviewPlaylistId || !serverPlaylists.some(pl => pl.id === selectedPreviewPlaylistId))
+		selectedPreviewPlaylistId = currentPlaylistId;
+	renderPlaylistManagerList();
+	if (selectedPreviewPlaylistId) {
+		let plMeta = serverPlaylists.find(pl => pl.id === selectedPreviewPlaylistId);
+		renderPlaylistPreviewLoading(plMeta);
+		sendMsg({"type": "preview_playlist", "id": selectedPreviewPlaylistId});
+	}
+	sendMsg({"type": "get_playlists"});
+}
+
+function closePlaylistManager() {
+	if (typeof playlistManagerMask === "undefined")
+		return;
+	playlistManagerMask.style.visibility = "hidden";
+	if (typeof pmRenameRow !== "undefined")
+		pmRenameRow.style.display = "none";
+}
 // on receive WebSocket server msg
 function onReceive(e) {
 	var msg = JSON.parse(e.data);
 	switch (msg.type) {
 		case "list":
+			if (msg.playlist_id !== undefined && msg.playlist_id !== null)
+				currentPlaylistId = msg.playlist_id;
+			if (msg.playlist_name !== undefined && msg.playlist_name !== null)
+				currentPlaylistName = msg.playlist_name;
+			updateActivePlaylistBar();
+
 			playingID = msg.id;
 			serverHasPin = msg.pin;
 			serverPlaylist = msg.playlist;
@@ -307,6 +520,8 @@ function onReceive(e) {
 				else if (!msg.update_only)
 					ytPlayer.cueVideoById(serverPlaylist[playingID].vid);
 			}
+			if (isPlaylistManagerOpen() && selectedPreviewPlaylistId === currentPlaylistId)
+				sendMsg({"type": "preview_playlist", "id": currentPlaylistId});
 			break;
 			
 		case "add":
@@ -317,6 +532,8 @@ function onReceive(e) {
 			
 			if (ytPlayerReady && !msg.update_only)
 				ytPlayer.cueVideoById(serverPlaylist[playingID].vid);
+			if (isPlaylistManagerOpen() && selectedPreviewPlaylistId === currentPlaylistId)
+				sendMsg({"type": "preview_playlist", "id": currentPlaylistId});
 			break;
 			
 		case "remove":
@@ -330,6 +547,8 @@ function onReceive(e) {
 				else
 					ytPlayer.cueVideoById("0");
 			}
+			if (isPlaylistManagerOpen() && selectedPreviewPlaylistId === currentPlaylistId)
+				sendMsg({"type": "preview_playlist", "id": currentPlaylistId});
 			break;
 			
 		case "move":
@@ -339,6 +558,8 @@ function onReceive(e) {
 			
 			if (ytPlayerReady && !msg.update_only)
 				ytPlayer.cueVideoById(serverPlaylist[playingID].vid);
+			if (isPlaylistManagerOpen() && selectedPreviewPlaylistId === currentPlaylistId)
+				sendMsg({"type": "preview_playlist", "id": currentPlaylistId});
 			break;
 			
 		case "pin":
@@ -351,6 +572,8 @@ function onReceive(e) {
 				serverPlaylist.splice(serverPlaylist.length - 1, 0, serverPlaylist.splice(msg.pin, 1)[0]);
 			}
 			rebuildPlaylist();
+			if (isPlaylistManagerOpen() && selectedPreviewPlaylistId === currentPlaylistId)
+				sendMsg({"type": "preview_playlist", "id": currentPlaylistId});
 			break;
 			
 		case "load":
@@ -428,6 +651,44 @@ function onReceive(e) {
 			
 		case "uid":
 			selfUserID = msg.id;
+			sendMsg({"type": "get_playlists"});
+			break;
+
+		case "playlists":
+			currentPlaylistId = msg.current_id || "";
+			serverPlaylists = msg.list || [];
+			{
+				let activeMeta = serverPlaylists.find(pl => pl.id === currentPlaylistId);
+				if (activeMeta)
+					currentPlaylistName = activeMeta.name;
+			}
+			updateActivePlaylistBar();
+
+			if (isPlaylistManagerOpen()) {
+				let selectedExists = serverPlaylists.some(pl => pl.id === selectedPreviewPlaylistId);
+				if (!selectedExists) {
+					selectedPreviewPlaylistId = currentPlaylistId;
+					if (selectedPreviewPlaylistId)
+						sendMsg({"type": "preview_playlist", "id": selectedPreviewPlaylistId});
+					else
+						renderPlaylistPreview(null);
+				}
+				else if (previewPlaylistData && previewPlaylistData.id === selectedPreviewPlaylistId) {
+					let updatedMeta = serverPlaylists.find(pl => pl.id === selectedPreviewPlaylistId);
+					if (updatedMeta && previewPlaylistData.name !== updatedMeta.name) {
+						previewPlaylistData.name = updatedMeta.name;
+						renderPlaylistPreview(previewPlaylistData);
+					}
+				}
+				renderPlaylistManagerList();
+				updatePreviewActionButtons();
+			}
+			break;
+
+		case "playlist_preview":
+			previewPlaylistData = msg;
+			if (!selectedPreviewPlaylistId || msg.id === selectedPreviewPlaylistId)
+				renderPlaylistPreview(msg);
 			break;
 			
 		case "userlist":
@@ -708,6 +969,209 @@ if (watchTogetherIP != null) {
 	
 	var $ipInfo = document.createElement("label");
 	$ipInfo.id = "connecting-ip";
+
+	var activePlaylistBar = document.createElement("div");
+	activePlaylistBar.id = "active-playlist-bar";
+
+		var activePlaylistNameText = document.createElement("span");
+		activePlaylistNameText.id = "active-playlist-name";
+		activePlaylistNameText.textContent = "Playlist: -";
+		activePlaylistBar.appendChild(activePlaylistNameText);
+
+		let managePlaylistsButton = document.createElement("button");
+		managePlaylistsButton.id = "manage-playlists-button";
+		managePlaylistsButton.textContent = "Playlists";
+		managePlaylistsButton.addEventListener("click", function() {
+			openPlaylistManager();
+		});
+		activePlaylistBar.appendChild(managePlaylistsButton);
+
+	var playlistManagerMask = document.createElement("div");
+	playlistManagerMask.id = "playlist-manager-mask";
+	playlistManagerMask.style.visibility = "hidden";
+	playlistManagerMask.addEventListener("click", function(e) {
+		if (e.target === playlistManagerMask)
+			closePlaylistManager();
+	});
+
+		let pmPanel = document.createElement("div");
+		pmPanel.id = "playlist-manager-panel";
+		pmPanel.addEventListener("click", function(e) { e.stopPropagation(); });
+		playlistManagerMask.appendChild(pmPanel);
+
+			let pmHeader = document.createElement("div");
+			pmHeader.id = "pm-header";
+			pmPanel.appendChild(pmHeader);
+
+				let pmHeaderTitle = document.createElement("h2");
+				pmHeaderTitle.id = "pm-header-title";
+				pmHeaderTitle.textContent = "Playlist Manager";
+				pmHeader.appendChild(pmHeaderTitle);
+
+				let pmCloseBtn = document.createElement("button");
+				pmCloseBtn.id = "pm-close-button";
+				pmCloseBtn.textContent = "✕";
+				pmCloseBtn.addEventListener("click", closePlaylistManager);
+				pmHeader.appendChild(pmCloseBtn);
+
+			let pmBody = document.createElement("div");
+			pmBody.id = "pm-body";
+			pmPanel.appendChild(pmBody);
+
+				let pmListColumn = document.createElement("div");
+				pmListColumn.id = "pm-list-column";
+				pmBody.appendChild(pmListColumn);
+
+					let pmCreateBox = document.createElement("div");
+					pmCreateBox.id = "pm-create-box";
+					pmListColumn.appendChild(pmCreateBox);
+
+						let pmNewNameInput = document.createElement("input");
+						pmNewNameInput.id = "pm-new-name-input";
+						pmNewNameInput.type = "text";
+						pmNewNameInput.placeholder = "New playlist name...";
+						pmNewNameInput.addEventListener("keydown", function(e) {
+							e.stopPropagation();
+							if (e.key === "Enter")
+								pmCreateEmptyBtn.click();
+						});
+						pmCreateBox.appendChild(pmNewNameInput);
+
+						let pmCreateEmptyBtn = document.createElement("button");
+						pmCreateEmptyBtn.className = "pm-action-btn primary";
+						pmCreateEmptyBtn.textContent = "+ New";
+						pmCreateEmptyBtn.addEventListener("click", function() {
+							let name = pmNewNameInput.value.trim();
+							if (!name) {
+								alert("Please enter a playlist name.");
+								return;
+							}
+							sendMsg({"type": "create_playlist", "name": name});
+							pmNewNameInput.value = "";
+						});
+						pmCreateBox.appendChild(pmCreateEmptyBtn);
+
+					var pmPlaylistList = document.createElement("div");
+					pmPlaylistList.id = "pm-playlist-list";
+					pmListColumn.appendChild(pmPlaylistList);
+
+				let pmPreviewColumn = document.createElement("div");
+				pmPreviewColumn.id = "pm-preview-column";
+				pmBody.appendChild(pmPreviewColumn);
+
+					let pmPreviewHeader = document.createElement("div");
+					pmPreviewHeader.id = "pm-preview-header";
+					pmPreviewColumn.appendChild(pmPreviewHeader);
+
+						let pmPreviewTitleRow = document.createElement("div");
+						pmPreviewTitleRow.id = "pm-preview-title-row";
+						pmPreviewHeader.appendChild(pmPreviewTitleRow);
+
+							let pmPreviewTitleInfo = document.createElement("div");
+							pmPreviewTitleRow.appendChild(pmPreviewTitleInfo);
+
+								var pmPreviewTitle = document.createElement("h3");
+								pmPreviewTitle.id = "pm-preview-title";
+								pmPreviewTitle.textContent = "Select a playlist";
+								pmPreviewTitleInfo.appendChild(pmPreviewTitle);
+
+								var pmPreviewMeta = document.createElement("div");
+								pmPreviewMeta.id = "pm-preview-meta";
+								pmPreviewTitleInfo.appendChild(pmPreviewMeta);
+
+							let pmPreviewActions = document.createElement("div");
+							pmPreviewActions.id = "pm-preview-actions";
+							pmPreviewTitleRow.appendChild(pmPreviewActions);
+
+								var pmSwitchBtn = document.createElement("button");
+								pmSwitchBtn.className = "pm-action-btn primary";
+								pmSwitchBtn.textContent = "Switch to Playlist";
+								pmSwitchBtn.addEventListener("click", function() {
+									if (!selectedPreviewPlaylistId || selectedPreviewPlaylistId === currentPlaylistId)
+										return;
+									sendMsg({"type": "switch_playlist", "id": selectedPreviewPlaylistId});
+								});
+								pmPreviewActions.appendChild(pmSwitchBtn);
+
+								var pmDuplicateBtn = document.createElement("button");
+								pmDuplicateBtn.className = "pm-action-btn";
+								pmDuplicateBtn.textContent = "Duplicate";
+								pmDuplicateBtn.title = "Duplicate this playlist with 'Copy - ' prefix";
+								pmDuplicateBtn.addEventListener("click", function() {
+									if (!selectedPreviewPlaylistId)
+										return;
+									sendMsg({"type": "duplicate_playlist", "id": selectedPreviewPlaylistId});
+								});
+								pmPreviewActions.appendChild(pmDuplicateBtn);
+
+								var pmRenameBtn = document.createElement("button");
+								pmRenameBtn.className = "pm-action-btn";
+								pmRenameBtn.textContent = "Rename";
+								pmRenameBtn.addEventListener("click", function() {
+									if (!selectedPreviewPlaylistId)
+										return;
+									let plMeta = serverPlaylists.find(pl => pl.id === selectedPreviewPlaylistId);
+									pmRenameInput.value = plMeta ? plMeta.name : "";
+									pmRenameRow.style.display = "flex";
+									pmRenameInput.focus();
+								});
+								pmPreviewActions.appendChild(pmRenameBtn);
+
+								var pmDeleteBtn = document.createElement("button");
+								pmDeleteBtn.className = "pm-action-btn danger";
+								pmDeleteBtn.textContent = "Delete";
+								pmDeleteBtn.addEventListener("click", function() {
+									if (!selectedPreviewPlaylistId || serverPlaylists.length <= 1)
+										return;
+									let plMeta = serverPlaylists.find(pl => pl.id === selectedPreviewPlaylistId);
+									let plName = plMeta ? plMeta.name : selectedPreviewPlaylistId;
+									if (confirm(`Delete playlist "${plName}"?`))
+										sendMsg({"type": "delete_playlist", "id": selectedPreviewPlaylistId});
+								});
+								pmPreviewActions.appendChild(pmDeleteBtn);
+
+						var pmRenameRow = document.createElement("div");
+						pmRenameRow.id = "pm-rename-row";
+						pmPreviewHeader.appendChild(pmRenameRow);
+
+							let pmRenameInput = document.createElement("input");
+							pmRenameInput.id = "pm-rename-input";
+							pmRenameInput.type = "text";
+							pmRenameInput.placeholder = "Enter new playlist name...";
+							pmRenameInput.addEventListener("keydown", function(e) {
+								e.stopPropagation();
+								if (e.key === "Enter")
+									pmRenameSaveBtn.click();
+								else if (e.key === "Escape")
+									pmRenameRow.style.display = "none";
+							});
+							pmRenameRow.appendChild(pmRenameInput);
+
+							let pmRenameSaveBtn = document.createElement("button");
+							pmRenameSaveBtn.className = "pm-action-btn primary";
+							pmRenameSaveBtn.textContent = "Save";
+							pmRenameSaveBtn.addEventListener("click", function() {
+								let newName = pmRenameInput.value.trim();
+								if (!newName) {
+									alert("Playlist name cannot be empty.");
+									return;
+								}
+								sendMsg({"type": "rename_playlist", "id": selectedPreviewPlaylistId, "name": newName});
+								pmRenameRow.style.display = "none";
+							});
+							pmRenameRow.appendChild(pmRenameSaveBtn);
+
+							let pmRenameCancelBtn = document.createElement("button");
+							pmRenameCancelBtn.className = "pm-action-btn";
+							pmRenameCancelBtn.textContent = "Cancel";
+							pmRenameCancelBtn.addEventListener("click", function() {
+								pmRenameRow.style.display = "none";
+							});
+							pmRenameRow.appendChild(pmRenameCancelBtn);
+
+					var pmPreviewList = document.createElement("div");
+					pmPreviewList.id = "pm-preview-list";
+					pmPreviewColumn.appendChild(pmPreviewList);
 	
 	let playlistControlFrame = document.createElement("div");
 	playlistControlFrame.id = "playlist-control";
@@ -1001,8 +1465,13 @@ if (watchTogetherIP != null) {
 	// =================================================================================
 	
 	document.addEventListener("keydown", function(event) {
+		if (event.code == "Escape" && isPlaylistManagerOpen()) {
+			closePlaylistManager();
+			return;
+		}
 		if (event.code == "KeyN" || event.code == "KeyI" || event.code == "KeyT") {  // Shift+N / I / T on youtube is nextVideo / miniPlayer / sizeControl
-			if (document.activeElement.tagName.toLowerCase() == "textarea")
+			let tag = document.activeElement ? document.activeElement.tagName.toLowerCase() : "";
+			if (tag == "textarea" || tag == "input")
 				return;
 			
 			event.preventDefault();
@@ -1052,6 +1521,7 @@ if (watchTogetherIP != null) {
 		document.body.appendChild(renameFrame);
 		document.body.appendChild(settingButton);
 		document.body.appendChild(settingFrame);
+		document.body.appendChild(playlistManagerMask);
 		
 		topBar.innerHTML = sanitizePolicy.createHTML("");
 		topBar.appendChild($ipInfo);
@@ -1060,6 +1530,7 @@ if (watchTogetherIP != null) {
 		let tmpElement = rightFrame;
 		rightFrame = rightFrame.parentElement;
 		rightFrame.removeChild(tmpElement);
+		rightFrame.appendChild(activePlaylistBar);
 		rightFrame.appendChild(playlistControlFrame);
 		rightFrame.appendChild($playlistContainer);
 		rightFrame.appendChild(playlistCountInfo);
