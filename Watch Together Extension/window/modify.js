@@ -43,6 +43,7 @@ var cacheVideoInfo = {};
 var cachePlaylistInfo = {};
 var targetPageTitle = "WatchTogether";
 var titleObserver = null;
+var isApplyingTitle = false;
 
 var currentPlaylistId = "";
 var currentPlaylistName = "";
@@ -175,9 +176,22 @@ function onServerClosed() {
 	history.back();
 };
 
+function normalizeTitleText(str) {
+	return String(str || "").replace(/\s+/g, " ").trim();
+}
+
 function applyPageTitle() {
-	if (document.title !== targetPageTitle)
+	if (isApplyingTitle || document.title === targetPageTitle)
+		return;
+	isApplyingTitle = true;
+	try {
 		document.title = targetPageTitle;
+		if (titleObserver)
+			titleObserver.takeRecords();
+	}
+	finally {
+		isApplyingTitle = false;
+	}
 }
 
 function updatePageTitle() {
@@ -185,7 +199,8 @@ function updatePageTitle() {
 		const videoID = serverPlaylist[playingID].vid;
 		const info = cacheVideoInfo[videoID];
 		if (info && info.title) {
-			targetPageTitle = `${info.title} - WatchTogether`;
+			const cleanTitle = normalizeTitleText(info.title);
+			targetPageTitle = cleanTitle ? `${cleanTitle} - WatchTogether` : "WatchTogether";
 			applyPageTitle();
 			return;
 		}
